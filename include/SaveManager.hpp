@@ -21,6 +21,10 @@ namespace DynPals {
     std::wstring RerollKey = L"None";
     std::wstring RerollModifier = L"None";
 
+    // Cycle skin of the Pal nearest to the player (Unset by default)
+    std::wstring CycleKey = L"None";
+    std::wstring CycleModifier = L"None";
+
     // Pre-cached hotkey data
     int MenuKeyVK = 'N';
     int MenuModVK = 0x12; // VK_MENU
@@ -34,6 +38,10 @@ namespace DynPals {
     int RerollKeyVK = 0;
     int RerollModVK = 0;
     bool bRerollIsGamepad = false;
+
+    int CycleKeyVK = 0;
+    int CycleModVK = 0;
+    bool bCycleIsGamepad = false;
 
     void CacheKeybinds();
 };

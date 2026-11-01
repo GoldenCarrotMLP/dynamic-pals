@@ -314,6 +314,7 @@ namespace DynPals {
         {
             bCloseOnEscape = true;
             bRequiresInputLock = true;
+            bCloseOnFocusLost = false; // Must not dismiss an update/conflict prompt just because the user alt-tabbed
         }
 
     protected:

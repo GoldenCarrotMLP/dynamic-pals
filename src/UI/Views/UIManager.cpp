@@ -560,6 +560,12 @@ namespace DynPals {
                     if (BindRerollBtn && BindRerollBtn->GetWidget()) {
                         Utils::SetTextSafely(BindRerollBtn->GetWidget(), STR("SetText"), FormatKeybindText(Mod, Key));
                     }
+                } else if (Target == 3) {
+                    Settings.CycleKey = Key;
+                    Settings.CycleModifier = Mod;
+                    if (BindCycleBtn && BindCycleBtn->GetWidget()) {
+                        Utils::SetTextSafely(BindCycleBtn->GetWidget(), STR("SetText"), FormatKeybindText(Mod, Key));
+                    }
                 }
                 Settings.CacheKeybinds(); // Updates RerollKeyVK to 'K' (0x4B)
                 SaveManager::Get().SaveWorldData();
@@ -784,6 +790,14 @@ namespace DynPals {
         BindRerollBtn = std::make_unique<UI::Button>(BindRerollBtnObj);
         BindRerollBtn->OnClicked([this]() { StartKeyCapture(2); });
 
+        UObject* BindCycleBtnObj = WidgetBuilder(UI::Assets::Blueprints::CommonButton, MyWidget)
+            .Text(FormatKeybindText(Settings.CycleModifier, Settings.CycleKey))
+            .DesiredSizeOverride(200.0f, 45.0f)
+            .UnlockButtonSize(200.0f)
+            .Build();
+        BindCycleBtn = std::make_unique<UI::Button>(BindCycleBtnObj);
+        BindCycleBtn->OnClicked([this]() { StartKeyCapture(3); });
+
         auto PrefsBuilder = UI::VerticalBox(MyWidget);
         PrefsBuilder.AddToVerticalBox(UI::Text(MyWidget).Text(L"Global Keybinds").Font(PalFontCache, L"Bold", 20).TextColor(Emerald), [](BoxSlotBuilder& Slot) { Slot.Padding(0, 0, 0, 15); });
         
@@ -799,9 +813,14 @@ namespace DynPals {
             .AddToHorizontalBox(UI::Text(MyWidget).Text(L"Direct Reroll Pal").Font(PalFontCache, L"Medium", 18).TextColor(White), [](BoxSlotBuilder& Slot) { Slot.Padding(0, 0, 20, 0).VerticalAlignment(EBuilderVerticalAlignment::VAlign_Center); })
             .AddToHorizontalBox(DynPals::WidgetBuilder(BindRerollBtnObj));
 
+        auto BindRow4 = UI::HorizontalBox(MyWidget)
+            .AddToHorizontalBox(UI::Text(MyWidget).Text(L"Cycle Nearest Pal Skin").Font(PalFontCache, L"Medium", 18).TextColor(White), [](BoxSlotBuilder& Slot) { Slot.Padding(0, 0, 20, 0).VerticalAlignment(EBuilderVerticalAlignment::VAlign_Center); })
+            .AddToHorizontalBox(DynPals::WidgetBuilder(BindCycleBtnObj));
+
         PrefsBuilder.AddToVerticalBox(BindRow1, [](BoxSlotBuilder& Slot) { Slot.Padding(0, 0, 0, 15); });
         PrefsBuilder.AddToVerticalBox(BindRow2, [](BoxSlotBuilder& Slot) { Slot.Padding(0, 0, 0, 15); });
         PrefsBuilder.AddToVerticalBox(BindRow3, [](BoxSlotBuilder& Slot) { Slot.Padding(0, 0, 0, 15); });
+        PrefsBuilder.AddToVerticalBox(BindRow4, [](BoxSlotBuilder& Slot) { Slot.Padding(0, 0, 0, 15); });
         PreferencesTabContainer = PrefsBuilder.Build();
 
         // --- 4. COMBINE INTO MAIN SCROLL BOX ---
@@ -1488,6 +1507,7 @@ namespace DynPals {
             if (BindMenuBtn)     BindMenuBtn->Tick();
             if (BindTestMenuBtn) BindTestMenuBtn->Tick();
             if (BindRerollBtn)   BindRerollBtn->Tick();
+            if (BindCycleBtn)    BindCycleBtn->Tick();
         }
         
         CacheScrollOffset();

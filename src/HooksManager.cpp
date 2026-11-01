@@ -364,6 +364,26 @@ static void OnEngineTick(Unreal::Hook::TCallbackIterationData<void>&, Unreal::UE
             } else {
                 bRerollKeyPressed = false;
             }
+
+            // Cycle Nearest Pal Skin Hotkey
+            static bool bCycleKeyPressed = false;
+            if (InputManager::Get().IsHotkeyDownFast(PlayerController, Settings.CycleModVK, Settings.CycleKeyVK, Settings.bCycleIsGamepad, Settings.CycleModifier, Settings.CycleKey)) {
+                if (!bCycleKeyPressed) {
+                    bCycleKeyPressed = true;
+                    DP_LOG(Default, "[Hotkey] Cycle Skin hotkey pressed (Key: '{}', Mod: '{}')", Settings.CycleKey, Settings.CycleModifier);
+
+                    UObject* NearestPal = Utils::GetClosestPalToPlayer(PlayerController);
+                    if (NearestPal && Utils::IsObjectValid(NearestPal)) {
+                        DP_LOG(Default, "[Hotkey] Nearest Pal resolved: '{}'. Cycling skin...", NearestPal->GetName());
+                        PalProcessor::Get().CycleSwap(NearestPal);
+                    } else {
+                        DP_LOG(Default, "[Hotkey] Cycle Skin pressed, but no Pal is near you.");
+                        NotificationManager::Get().EnqueueToast(L"No Pal nearby to cycle.", EPalLogPriority::Normal, EPalLogContentToneType::Negative);
+                    }
+                }
+            } else {
+                bCycleKeyPressed = false;
+            }
         }
     }
 

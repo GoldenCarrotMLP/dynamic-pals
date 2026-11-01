@@ -37,10 +37,22 @@ void UIRegistry::TickAll(UObject* PlayerController) {
   for (UIBase* UI : RegisteredUIs) {
     UI->ProcessTick(PlayerController);
   }
+
+  // A UI can disappear without its close path running (GC, invalidation), so never keep the lock with nothing open
+  if (bIsInputLocked) {
+    UpdateInputState(PlayerController);
+    UpdateTickState();
+  }
+}
+
+void UIRegistry::ReapplyInputLock(UObject* PlayerController) {
+  if (!bIsInputLocked) return;
+  bIsInputLocked = false;
+  UpdateInputState(PlayerController);
 }
 
 void UIRegistry::UpdateTickState() {
-  bRequiresTick = false;
+  bRequiresTick = bIsInputLocked;
 
   for (const UIBase* UI : RegisteredUIs) {
     if (UI && (UI->IsOpen() || UI->IsToggleRequested())) {

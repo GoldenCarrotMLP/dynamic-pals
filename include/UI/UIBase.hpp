@@ -1,4 +1,5 @@
 #pragma once
+#include <vector>
 #include <Unreal/UObjectGlobals.hpp>
 
 namespace DynPals {
@@ -15,11 +16,7 @@ namespace DynPals {
         // Silently refreshes the UI without closing it
         void RequestRebuild();
 
-        void InvalidateWidget() { 
-            MyWidget = nullptr; 
-            bIsOpen = false; 
-            OnInvalidate(); 
-        }
+        void InvalidateWidget();
 
         
         bool IsOpen() const { return bIsOpen; }
@@ -43,16 +40,22 @@ namespace DynPals {
 
         void DestroyWidget();
 
+        // Removes every widget this UI created that is no longer MyWidget from the viewport.
+        // Guarantees nothing we built can stay on screen once we stop tracking it.
+        void PurgeStaleWidgets();
+
         RC::Unreal::UObject* MyWidget = nullptr;
         RC::Unreal::UObject* CurrentPlayerController = nullptr;
         
         bool bIsOpen = false;
         bool bRequiresInputLock = true;
         bool bCloseOnEscape = true;
+        bool bCloseOnFocusLost = true; // Alt+Tab closes the UI cleanly instead of leaving it half-alive
 
     private:
         bool bToggleRequested = false;
         bool bRebuildRequested = false;
         bool bWasEscapeDown = false;
+        std::vector<RC::Unreal::UObject*> OwnedWidgets; // Every root widget BuildWidget() produced
     };
 }

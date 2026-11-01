@@ -4,6 +4,7 @@
 #include "Utils.hpp"
 #include "AsyncHelper.hpp"
 #include "VFXManager.hpp"
+#include "NotificationManager.hpp"
 #include "../include/NativeAsyncLoader.hpp"
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <random>
@@ -1480,6 +1481,90 @@ void PalProcessor::ForceSwap(UObject* Character, int SwapIndex, int DelayMs) {
 
 	ClearSwappedStatus(id.InstanceID, Character);
 	ScheduleProcessPal(Character, DelayMs, false, SwapIndex, false);
+}
+
+void PalProcessor::CycleSwap(UObject* Character) {
+	FPalIdentity id = ResolvePalIdentity(Character);
+	if (!id.bIsValid) return;
+
+	static UObject* PalUtil = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, STR("/Script/Pal.Default__PalUtility"));
+	if (!PalUtil || !Utils::IsObjectValid(PalUtil)) return;
+
+	struct { UObject* Char; FName RetVal; } CharIDParams{Character, FName()};
+	Utils::CallFunction(PalUtil, STR("GetCharacterIDFromCharacter"), &CharIDParams);
+	std::wstring RawCharID = CharIDParams.RetVal.ToString();
+	std::wstring CharID = StripCharacterPrefix(RawCharID);
+
+	PalPersistData* ExistingData = SaveManager::Get().GetPersistData(id.InstanceID);
+	PalRuntimeStats stats = RetrievePalStats(id.IndivParam, RawCharID, id.InstanceID, false);
+
+	struct { UObject* Actor; bool RetVal; } WildParams{Character, false};
+	Utils::CallFunction(PalUtil, STR("IsWildNPC"), &WildParams);
+
+	struct { bool RetVal; } RareParams{false};
+	Utils::CallFunction(id.IndivParam, STR("IsRarePal"), &RareParams);
+
+	struct { uint8_t RetVal; } GenderParams{0};
+	Utils::CallFunction(id.IndivParam, STR("GetGenderType"), &GenderParams);
+	std::wstring GenderStr = (GenderParams.RetVal == 1) ? L"Male" : ((GenderParams.RetVal == 2) ? L"Female" : L"None");
+
+	struct { FName RetVal; } SkinParams{FName()};
+	Utils::CallFunction(id.IndivParam, STR("GetSkinName"), &SkinParams);
+	std::wstring SkinName = SkinParams.RetVal.ToString();
+	if (SkinName == L"None") SkinName = L"";
+	if (SwapIdentity::IsDynamicSkin(SkinName)) {
+		SkinName = ExistingData ? ExistingData->OriginalSkinName : L"";
+	}
+
+	std::vector<std::wstring> Traits;
+	struct { TArray<FName> RetVal; } TraitsParams;
+	Utils::CallFunction(id.IndivParam, STR("GetPassiveSkillList"), &TraitsParams);
+	for (int32_t i = 0; i < TraitsParams.RetVal.Num(); ++i) {
+		Traits.push_back(TraitsParams.RetVal[i].ToString());
+	}
+
+	std::wstring CurrentSwapLabel = ExistingData ? ExistingData->SwapLabel : L"";
+	auto evaluations = ConfigManager::Get().EvaluateAllSwaps(CharID, RareParams.RetVal, GenderStr, Traits, stats.Level, SkinName, stats.Rank, stats.Friendship, WildParams.RetVal, CurrentSwapLabel);
+
+	// Same order as the Alt+N dropdown (grouped by pack name). Lower-priority swaps are kept,
+	// only swaps that fail a hard requirement (gender, level, traits, ...) are skipped.
+	const auto& configs = ConfigManager::Get().GetConfigs();
+	std::map<std::wstring, std::vector<int>> packs;
+	for (const auto& eval : evaluations) {
+		if (eval.IsValid || eval.RejectionReason == L"Sub-optimal priority") {
+			packs[configs[eval.ConfigIndex].PackName].push_back(eval.ConfigIndex);
+		}
+	}
+	std::vector<int> cycleList;
+	for (auto& [packName, indices] : packs) cycleList.insert(cycleList.end(), indices.begin(), indices.end());
+
+	if (cycleList.empty()) {
+		NotificationManager::Get().EnqueueToast(L"No skins available for " + CharID + L".", EPalLogPriority::Normal, EPalLogContentToneType::Negative);
+		return;
+	}
+
+	int persistedIndex = ExistingData ? ConfigManager::Get().FindConfigIndex(ExistingData->PackName, ExistingData->SkinName, ExistingData->SwapLabel, ExistingData->SkelMeshPath, CharID) : -1;
+	int currentIndex = persistedIndex;
+
+	// The persisted swap only updates once the async load + apply finishes, so remember the
+	// last requested target to keep advancing when the hotkey is pressed again before that.
+	static std::map<std::wstring, std::pair<int, int>> PendingCycles; // InstanceID -> {persisted index at request, requested index}
+	auto pending = PendingCycles.find(id.InstanceID);
+	if (pending != PendingCycles.end() && pending->second.first == persistedIndex) {
+		currentIndex = pending->second.second;
+	}
+
+	auto it = std::find(cycleList.begin(), cycleList.end(), currentIndex);
+	size_t pos = (it == cycleList.end()) ? 0 : (static_cast<size_t>(it - cycleList.begin()) + 1) % cycleList.size();
+	int nextIndex = cycleList[pos];
+
+	const auto& cfg = configs[nextIndex];
+	std::wstring label = !cfg.SwapLabel.empty() ? cfg.SwapLabel : (!cfg.SkinName.empty() ? cfg.SkinName : cfg.SkelMeshPath);
+	DP_LOG(Default, "[CycleSwap] '{}' (ID: '{}') -> '{}' ({}/{})", CharID, id.InstanceID, label, pos + 1, cycleList.size());
+	NotificationManager::Get().EnqueueToast(fmt::format(L"{} skin {}/{}: {}", CharID, pos + 1, cycleList.size(), label));
+
+	PendingCycles[id.InstanceID] = { persistedIndex, nextIndex };
+	ForceSwap(Character, nextIndex);
 }
 
 int PalProcessor::EvaluateIdealSwapIndex(UObject* Character, std::wstring& OutInstanceID) {

@@ -708,6 +708,53 @@ inline UObject* LoadAssetInternal(const std::wstring& AssetPath, bool bAllowBloc
         return aimedPal ? aimedPal : closestPal;
     }
 
+    // Closest Pal to the player's pawn (ignores camera direction and other players).
+    inline RC::Unreal::UObject* GetClosestPalToPlayer(RC::Unreal::UObject* PlayerController, double MaxDistance = 5000.0) {
+        if (!PlayerController || !IsObjectValid(PlayerController)) return nullptr;
+
+        RC::Unreal::UObject* PlayerPawn = nullptr;
+        CallFunction(PlayerController, STR("K2_GetPawn"), &PlayerPawn);
+        if (!PlayerPawn || !IsObjectValid(PlayerPawn)) return nullptr;
+
+        struct { FVector_UE5 RetVal; } PawnLocParams;
+        CallFunction(PlayerPawn, STR("K2_GetActorLocation"), &PawnLocParams);
+        FVector_UE5 PlayerLoc = PawnLocParams.RetVal;
+
+        RC::Unreal::UClass* PlayerCharClass = GetClassCached(STR("/Script/Pal.PalPlayerCharacter"));
+
+        std::vector<RC::Unreal::UObject*> AllPals;
+        RC::Unreal::UObjectGlobals::FindAllOf(STR("PalCharacter"), AllPals);
+
+        RC::Unreal::UObject* closestPal = nullptr;
+        double closestDistSq = MaxDistance * MaxDistance;
+
+        for (RC::Unreal::UObject* Pal : AllPals) {
+            if (Pal == PlayerPawn || !IsObjectValid(Pal)) continue;
+            if (PlayerCharClass && Pal->GetClassPrivate()->IsChildOf(PlayerCharClass)) continue;
+
+            bool bHidden = false;
+            GetPropertyValue<bool>(Pal, STR("bHidden"), bHidden, true);
+            bool bBeingDestroyed = false;
+            GetPropertyValue<bool>(Pal, STR("bActorIsBeingDestroyed"), bBeingDestroyed, true);
+
+            if (bHidden || bBeingDestroyed) continue;
+
+            struct { FVector_UE5 RetVal; } PalLocParams;
+            CallFunction(Pal, STR("K2_GetActorLocation"), &PalLocParams);
+            FVector_UE5 PalLoc = PalLocParams.RetVal;
+
+            double dx = PalLoc.X - PlayerLoc.X, dy = PalLoc.Y - PlayerLoc.Y, dz = PalLoc.Z - PlayerLoc.Z;
+            double distSq = dx * dx + dy * dy + dz * dz;
+
+            if (distSq < closestDistSq) {
+                closestDistSq = distSq;
+                closestPal = Pal;
+            }
+        }
+
+        return closestPal;
+    }
+
     inline std::vector<std::wstring> GetAssetsInVirtualFolder(const std::wstring& FolderPath) {
         {
             std::shared_lock<std::shared_mutex> read_lock(Caches::FolderMutex);

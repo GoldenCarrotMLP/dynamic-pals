@@ -99,6 +99,7 @@ The release zips produced by the build (`DynamicPals_AutoUpdate.zip` / `DynamicP
 * **`Alt + N`:** Toggles the manual customization menu when looking at a Pal.
 * **`Escape` (while menu is open):** Safely closes the menu, re-hiding the mouse cursor and returning input capture to the game camera.
 * **Reroll Pal:** Unbound by default. Assign a key in the menu's settings tab to reroll the Pal in your crosshair instantly.
+* **Cycle Nearest Pal Skin:** Unbound by default. Assign a key in the menu's settings tab to step the Pal closest to you through its skin list, in the same order as the menu dropdown.
 
 All hotkeys can be rebound from the settings tab of the `Alt + N` menu.
 

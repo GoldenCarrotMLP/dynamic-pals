@@ -28,6 +28,10 @@ namespace DynPals {
     bRerollIsGamepad = (RerollKey.rfind(L"Gamepad_", 0) == 0);
     RerollKeyVK = InputManager::Get().KeyNameToVK(RerollKey);
     RerollModVK = InputManager::Get().KeyNameToVK(RerollModifier);
+
+    bCycleIsGamepad = (CycleKey.rfind(L"Gamepad_", 0) == 0);
+    CycleKeyVK = InputManager::Get().KeyNameToVK(CycleKey);
+    CycleModVK = InputManager::Get().KeyNameToVK(CycleModifier);
 }
 
     void SaveManager::Initialize(const std::wstring& BasePath) {
@@ -99,6 +103,8 @@ namespace DynPals {
 
                 Settings.RerollKey = Utils::StringToWString(data.at("Settings").value("RerollKey", "None"));
                 Settings.RerollModifier = Utils::StringToWString(data.at("Settings").value("RerollModifier", "None"));
+                Settings.CycleKey = Utils::StringToWString(data.at("Settings").value("CycleKey", "None"));
+                Settings.CycleModifier = Utils::StringToWString(data.at("Settings").value("CycleModifier", "None"));
 
             } else {
                 Settings.bFocusPal = true;
@@ -186,6 +192,8 @@ namespace DynPals {
 
             settingsObj["RerollKey"] = Utils::WStringToString(settingsCopy.RerollKey);
             settingsObj["RerollModifier"] = Utils::WStringToString(settingsCopy.RerollModifier);
+            settingsObj["CycleKey"] = Utils::WStringToString(settingsCopy.CycleKey);
+            settingsObj["CycleModifier"] = Utils::WStringToString(settingsCopy.CycleModifier);
 
             out["Settings"] = settingsObj;
             

@@ -44,6 +44,7 @@ namespace DynPals {
         void CheckAndTriggerUpdate(RC::Unreal::UObject* Character);
 
         void ForceSwap(RC::Unreal::UObject* Character, int SwapIndex, int DelayMs = 10);
+        void CycleSwap(RC::Unreal::UObject* Character);
         void DelayedSwap(RC::Unreal::UObject* Character, int SwapIndex, const std::wstring& CompName);
         void DelayedReroll(RC::Unreal::UObject* Character, const std::wstring& CompName);
         void ScanActivePals();
