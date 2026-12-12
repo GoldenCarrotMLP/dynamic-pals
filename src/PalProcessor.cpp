@@ -1869,6 +1869,94 @@ static void BindNativeMontageNotifies(UObject* AnimInst, const FAnimStateCache& 
         }
     }
 }
+
+// =========================================================================
+// COMPATIBLE-SKELETON SUPPORT
+// =========================================================================
+// USkeletalMeshComponent::InitAnim (UE 5.1) destroys and recreates the main AnimInstance
+// whenever AnimInstance->CurrentSkeleton != NewMesh->Skeleton. That is a pointer compare,
+// not USkeleton::IsCompatible, so a mesh built on a *compatible* skeleton always trips it.
+// A recreated instance never receives NativeBeginPlay / BlueprintBeginPlay (UE 5.1 only
+// calls those from USkeletalMeshComponent::BeginPlay), which leaves UPalAnimInstance's
+// Montage_PlayList / OnMontageNotifyBeginDelegate wiring and ABP_MonsterBase's TSCached_*
+// references unset. Skills that advance on those (Tackle module "Starttossin",
+// KingBahamut AirCrash "JumpUp"/"Burst", DarkMechaDragon SetFunnel/WarpComet, ...) stall.
+//
+// Instead of rewriting NewSkelMesh->Skeleton (which mutates the shared mesh asset and
+// throws away the compatible-skeleton setup), seed the live instance's CurrentSkeleton
+// with the incoming mesh's skeleton. InitAnim then sees no mismatch, keeps the instance
+// and only re-initialises it; InitializeAnimation assigns that same skeleton itself.
+// Vanilla montages keep playing because Montage_Play checks
+// CurrentSkeleton->IsCompatible(MontageSkeleton), which holds when the mesh's skeleton
+// lists the vanilla skeleton in CompatibleSkeletons.
+static bool IsPalAnimInstance(UObject* AnimInst) {
+    if (!AnimInst || !Utils::IsObjectValid(AnimInst)) return false;
+    UClass* PalAnimClass = Utils::GetClassCached(STR("/Script/Pal.PalAnimInstance"), true);
+    UClass* Cls = AnimInst->GetClassPrivate();
+    return PalAnimClass && Cls && Cls->IsChildOf(PalAnimClass);
+}
+
+// Returns true when the mesh can keep its own skeleton (same skeleton, or CurrentSkeleton was
+// seeded). Returns false when the caller should fall back to the legacy behaviour of
+// re-pointing the mesh at the vanilla skeleton: meshes on an unrelated skeleton that declares
+// no CompatibleSkeletons only work that way, and their montages would otherwise be rejected.
+static bool PreseedAnimInstanceSkeleton(UObject* AnimInst, UObject* NewSkelMesh, UClass* AnimClass) {
+    if (!AnimInst || !Utils::IsObjectValid(AnimInst)) return false;
+    if (!NewSkelMesh || !Utils::IsObjectValid(NewSkelMesh)) return false;
+
+    UObject* NewSkeleton = nullptr;
+    Utils::GetPropertyValue<UObject*>(NewSkelMesh, STR("Skeleton"), NewSkeleton, true);
+    if (!NewSkeleton || !Utils::IsObjectValid(NewSkeleton)) return false;
+
+    UObject* CurrentSkeleton = nullptr;
+    Utils::GetPropertyValue<UObject*>(AnimInst, STR("CurrentSkeleton"), CurrentSkeleton, true);
+    if (CurrentSkeleton == NewSkeleton) return true; // Same-skeleton replacer: nothing to do.
+
+    UObject* AnimTargetSkeleton = nullptr;
+    if (AnimClass && Utils::IsObjectValid(AnimClass)) {
+        Utils::GetPropertyValue<UObject*>(AnimClass, STR("TargetSkeleton"), AnimTargetSkeleton, true);
+    }
+
+    // Montage_Play runs NewSkeleton->IsCompatible(VanillaSkeleton). Resolving the soft pointers
+    // in CompatibleSkeletons is not worth the layout risk here, but an empty list can never
+    // pass, so treat that as "not a compatible-skeleton mesh".
+    if (AnimTargetSkeleton && AnimTargetSkeleton != NewSkeleton) {
+        int32_t NumCompatible = 0;
+        if (FProperty* CompatProp = Utils::GetProperty(NewSkeleton, STR("CompatibleSkeletons"), true)) {
+            if (auto* CompatArray = CompatProp->ContainerPtrToValuePtr<TArray<uint8_t>>(NewSkeleton)) {
+                NumCompatible = CompatArray->Num();
+            }
+        }
+        if (NumCompatible == 0) {
+            DP_LOG(Warning, "[CompatSkeleton] Skeleton '{}' lists no CompatibleSkeletons (expected '{}'); falling back to the vanilla skeleton for this mesh.",
+                NewSkeleton->GetName(), AnimTargetSkeleton->GetName());
+            return false;
+        }
+    }
+
+    if (!Utils::SetPropertyValue<UObject*>(AnimInst, STR("CurrentSkeleton"), NewSkeleton, true)) {
+        DP_LOG(Warning, "[CompatSkeleton] Could not write CurrentSkeleton on '{}'; falling back to the vanilla skeleton.",
+            AnimInst->GetName());
+        return false;
+    }
+
+    DP_LOG(Default, "[CompatSkeleton] Seeded CurrentSkeleton '{}' -> '{}' on '{}' so InitAnim keeps the existing instance.",
+        CurrentSkeleton ? CurrentSkeleton->GetName() : std::wstring(L"None"), NewSkeleton->GetName(), AnimInst->GetName());
+    return true;
+}
+
+// Fallback for instances that were recreated anyway (AnimTarget swaps, or the seed failed):
+// replay the Blueprint half of BeginPlay so ABP_MonsterBase re-caches its owner/components.
+// The native half (UPalAnimInstance::NativeBeginPlay) is not a UFUNCTION; its delegate wiring
+// is covered by BindNativeMontageNotifies below.
+static void InvokeBlueprintBeginPlay(UObject* AnimInst) {
+    if (!AnimInst || !Utils::IsObjectValid(AnimInst)) return;
+    UFunction* BeginPlayFunc = AnimInst->GetFunctionByNameInChain(STR("BlueprintBeginPlay"));
+    if (BeginPlayFunc) {
+        Utils::SafeProcessEvent(AnimInst, BeginPlayFunc, nullptr);
+    }
+}
+
 // =========================================================================
 // APPLY MESH & ANIM
 // =========================================================================
@@ -1952,8 +2040,21 @@ static void ApplyMeshAndAnim(const FMeshApplyParams& Params, bool bNeedsAnimRebu
 
     // 4. Rebuild Assets
     if (Params.NewSkelMesh && Utils::IsObjectValid(Params.NewSkelMesh)) {
-        if (Params.TargetSkeleton && Utils::IsObjectValid(Params.TargetSkeleton)) {
-            Utils::SetPropertyValue<UObject*>(Params.NewSkelMesh, STR("Skeleton"), Params.TargetSkeleton, false);
+        // Keep the mesh's own (possibly compatible) skeleton. Rather than rewriting the shared
+        // asset, stop InitAnim from tearing down the live AnimInstance (see
+        // PreseedAnimInstanceSkeleton). When bNeedsAnimRebuild is set the instance was already
+        // cleared above, so there is nothing to keep.
+        bool bKeepMeshSkeleton = !bNeedsAnimRebuild &&
+            PreseedAnimInstanceSkeleton(OldAnimInst, Params.NewSkelMesh, Params.TargetAnimClass);
+
+        // Legacy path: only for meshes whose skeleton cannot play the vanilla montages
+        // (or AnimTarget rebuilds), where re-pointing at the vanilla skeleton is still needed.
+        if (!bKeepMeshSkeleton && Params.TargetSkeleton && Utils::IsObjectValid(Params.TargetSkeleton)) {
+            UObject* MeshSkeleton = nullptr;
+            Utils::GetPropertyValue<UObject*>(Params.NewSkelMesh, STR("Skeleton"), MeshSkeleton, true);
+            if (MeshSkeleton != Params.TargetSkeleton) {
+                Utils::SetPropertyValue<UObject*>(Params.NewSkelMesh, STR("Skeleton"), Params.TargetSkeleton, false);
+            }
         }
         struct { UObject* InMesh; bool bReinitPose; } MeshParams{ Params.NewSkelMesh, true };
         Utils::CallFunction(Params.MeshComp, STR("SetSkinnedAssetAndUpdate"), &MeshParams);
@@ -2001,6 +2102,16 @@ static void ApplyMeshAndAnim(const FMeshApplyParams& Params, bool bNeedsAnimRebu
     UObject* NewAnimInst = nullptr;
     Utils::CallFunction(Params.MeshComp, STR("GetAnimInstance"), &NewAnimInst);
     if (NewAnimInst && Utils::IsObjectValid(NewAnimInst) && IsValidPalActor(Params.Character)) {
+        // Pointer compare only: OldAnimInst may already be torn down, so never dereference it here.
+        // (It cannot have been reused for NewAnimInst: an unreachable object keeps its memory until GC.)
+        if (NewAnimInst != OldAnimInst) {
+            if (!bNeedsAnimRebuild) {
+                DP_LOG(Warning, "[CompatSkeleton] AnimInstance was recreated during the swap (now '{}'); replaying BlueprintBeginPlay.",
+                    NewAnimInst->GetName());
+            }
+            InvokeBlueprintBeginPlay(NewAnimInst);
+        }
+
         RestoreAnimInstanceCaches(Params.Character, NewAnimInst, StateCache);
         BindNativeMontageNotifies(NewAnimInst, StateCache, Params.Character);
 
@@ -2008,7 +2119,12 @@ static void ApplyMeshAndAnim(const FMeshApplyParams& Params, bool bNeedsAnimRebu
         Utils::CallFunction(Params.MeshComp, STR("GetPostProcessInstance"), &PostProcessInst);
         if (PostProcessInst && Utils::IsObjectValid(PostProcessInst)) {
             RestoreAnimInstanceCaches(Params.Character, PostProcessInst, StateCache);
-            BindNativeMontageNotifies(PostProcessInst, StateCache, Params.Character);
+            // BindNativeMontageNotifies writes at UPalAnimInstance-only offsets (0x348/0x358 lie past
+            // UAnimInstance). Mesh post-process ABPs (spring bone / KawaiiPhysics) derive from plain
+            // UAnimInstance, where those offsets are the Blueprint's own members.
+            if (IsPalAnimInstance(PostProcessInst)) {
+                BindNativeMontageNotifies(PostProcessInst, StateCache, Params.Character);
+            }
         }
     }
 
