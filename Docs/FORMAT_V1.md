@@ -16,7 +16,7 @@ Place V1 files in `Palworld/Pal/Content/Paks/~mods/SwapJSON/` (subfolders are sc
 
 | Property | Type | Required | Description / Options |
 | :--- | :--- | :---: | :--- |
-| **`CharacterID`** | String | **Yes** | Internal ID of the target Pal (e.g., `"PinkCat"`). See [PAL_IDS.json](./PAL_IDS.json). Boss/alpha prefixes (`BOSS_`, `MiddleBoss_`, `RAID_`, `GYM_`, `PREDATOR_`) and the `_Otomo` suffix are stripped from the Pal before matching, so `"PinkCat"` also covers alpha PinkCats. |
+| **`CharacterID`** | String | **Yes** | Internal ID of the target Pal (e.g., `"PinkCat"`). See [PAL_IDS.json](./PAL_IDS.json). Boss/alpha prefixes (`BOSS_`, `MiddleBoss_`, `RAID_`, `GYM_`, `PREDATOR_`) and the `_Otomo` suffix (for raid bosses also the `_2` of the ultra version) are stripped from the Pal before matching, so `"PinkCat"` also covers alpha PinkCats. |
 | **`SkelMeshPath`** | String | **Yes\*** | Game-internal path to the skeletal mesh asset. \*May be omitted for material/morph-only swaps, as long as a `SwapLabel` is given. |
 | **`SwapLabel`** | String | No | Display name for this swap in the in-game menu. Aliases: `SkinLabel`, `SwapName`. Auto-generated from the mesh/material names when omitted. Duplicate labels for the same Pal within one pack are auto-numbered (`"Label (2)"`). |
 | **`AnimTarget`** | String | No | Pal ID (e.g., `"Anubis"`) whose blueprint animations should be used, or a full animation-blueprint class path. |

@@ -833,6 +833,29 @@ if (GetSkinIconAddr) {
         }, nullptr);
         DP_LOG(Default, "Successfully registered native callback hook on Actor:SetOwner.");
     }
+
+    // Every action blueprint calls this before it plays anything (see PalProcessor::UseSkinMontages)
+    UFunction* BeginActionFunc = UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, STR("/Script/Pal.PalActionBase:OnBeginAction"));
+    if (BeginActionFunc) {
+        BeginActionFunc->RegisterPreHook([](UnrealScriptFunctionCallableContext& Context, void*) {
+            PalProcessor::Get().UseSkinMontages(Context.Context);
+        }, nullptr);
+        DP_LOG(Default, "Successfully hooked PalActionBase:OnBeginAction (skin montages for raid bosses).");
+    }
+
+    // Montages that are fixed in an action's code, such as the death of the Hartalis raid boss
+    UFunction* PlayMontageFunc = UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, STR("/Script/AnimGraphRuntime.PlayMontageCallbackProxy:CreateProxyObjectForPlayMontage"));
+    if (PlayMontageFunc) {
+        PlayMontageFunc->RegisterPreHook([](UnrealScriptFunctionCallableContext& Context, void*) {
+            UFunction* Func = Context.TheStack.Node();
+            FProperty* MeshProp = Func ? Func->GetPropertyByNameInChain(STR("InSkeletalMeshComponent")) : nullptr;
+            FProperty* MontageProp = Func ? Func->GetPropertyByNameInChain(STR("MontageToPlay")) : nullptr;
+            if (!MeshProp || !MontageProp) return;
+
+            UObject* MeshComp = *MeshProp->ContainerPtrToValuePtr<UObject*>(Context.TheStack.Locals());
+            PalProcessor::Get().UseSkinMontage(MeshComp, *MontageProp->ContainerPtrToValuePtr<UObject*>(Context.TheStack.Locals()));
+        }, nullptr);
+    }
 }
 
 }

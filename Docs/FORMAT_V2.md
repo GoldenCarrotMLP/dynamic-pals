@@ -9,7 +9,7 @@ Place V2 files in `Palworld/Pal/Content/Paks/~mods/ModelJSON/` (subfolders are s
 ## Root Schema
 * `ModelPack` *(String, Optional)*: Descriptive label for UI display. Alias: `PackName`. Defaults to the JSON file name when omitted.
 * `SkinList` *(Object, Required)*: Map of `CharacterID` → map of `Skin Label` → skin properties.
-  * The `CharacterID` key is the Pal's internal ID (see [PAL_IDS.json](./PAL_IDS.json)). Boss/alpha prefixes (`BOSS_`, `MiddleBoss_`, `RAID_`, `GYM_`, `PREDATOR_`) and the `_Otomo` suffix are stripped from the Pal before matching, so `"PinkCat"` also covers alpha PinkCats.
+  * The `CharacterID` key is the Pal's internal ID (see [PAL_IDS.json](./PAL_IDS.json)). Boss/alpha prefixes (`BOSS_`, `MiddleBoss_`, `RAID_`, `GYM_`, `PREDATOR_`) and the `_Otomo` suffix (for raid bosses also the `_2` of the ultra version) are stripped from the Pal before matching, so `"PinkCat"` also covers alpha PinkCats.
   * The `Skin Label` key is the display name shown in the in-game menu. It can be overridden with a `SwapLabel` / `SkinLabel` property inside the entry.
 
 ---

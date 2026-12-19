@@ -58,6 +58,10 @@ namespace DynPals {
 
         std::vector<RC::Unreal::UObject*> GetLinkedPals(RC::Unreal::UObject* Character);
 
+        // For actions the game starts by their original class (raid bosses): the skin's montages instead of the original ones
+        void UseSkinMontages(RC::Unreal::UObject* Action);
+        void UseSkinMontage(RC::Unreal::UObject* MeshComp, RC::Unreal::UObject*& Montage);
+
         bool OnUObjectDeleted(RC::Unreal::UObject* Obj);
 
     private:

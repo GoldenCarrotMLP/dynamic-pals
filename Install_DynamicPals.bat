@@ -2,6 +2,8 @@
 @echo off
 title Dynamic Pals ^& UE4SS Auto-Installer
 setlocal
+rem A PowerShell 7 terminal passes on its own module path, which hides cmdlets such as Get-FileHash
+set "PSModulePath="
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iex ((Get-Content '%~f0') -join [Environment]::NewLine)"
 pause
 exit /b %errorlevel%
@@ -11,12 +13,110 @@ exit /b %errorlevel%
 # ====================================================================================
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-# UE4SS Version Hashes mapped to their display name and color
-$UE4SS_Hashes = @{
-    "8AC18FBFFC1EF96B0662D4A2D537B3F224C26D65CAABA7989A9404C566102B26" = @{ Text = "Experimental latest"; Color = "Green" }
-    "D0107F63E567313CB6A15C505B5DB2BDBA38130964A04E019BDA7611C6178022" = @{ Text = "Palworld outdated"; Color = "Red" }
-    "2D76EEE05CD3DE480539F1D96DA7366BF8FE445EF6B85A5C9DDD38BD503E508E" = @{ Text = "Palworld outdated"; Color = "Yellow" }
-    "21B691A69A20C0801F465369D4FCBCA7D7444764022FAC2A7E8EDC7709EF92B8" = @{ Text = "Palworld latest"; Color = "Green" }
+# Invoke-WebRequest is many times slower in Windows PowerShell while it draws its progress bar
+$ProgressPreference = "SilentlyContinue"
+
+$UE4SS_Repo = "Okaetsu/RE-UE4SS"
+
+# SHA256 of UE4SS.dll -> the release it came from. Only used to name a version and to skip a download:
+# a build that is missing here is compared with the DLL inside the latest release instead.
+$UE4SS_Releases = @{
+    "3843D81A8280096B0DE3C750EEBF15507E374C250DC551CBF07E7BE7ACC1E2BA" = "palworld-4.0.0"
+    "21B691A69A20C0801F465369D4FCBCA7D7444764022FAC2A7E8EDC7709EF92B8" = "2281fa31"
+    "2D76EEE05CD3DE480539F1D96DA7366BF8FE445EF6B85A5C9DDD38BD503E508E" = "experimental-palworld"
+    "D0107F63E567313CB6A15C505B5DB2BDBA38130964A04E019BDA7611C6178022" = "old Palworld build"
+    "8AC18FBFFC1EF96B0662D4A2D537B3F224C26D65CAABA7989A9404C566102B26" = "upstream experimental, not the Palworld build"
+}
+
+# Returns the newest Palworld release of UE4SS, or $null when GitHub cannot be reached
+function Get-LatestUE4SS {
+    try {
+        $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$UE4SS_Repo/releases/latest" -Headers @{ "User-Agent" = "PowerShell-UE4SS-Installer" } -UseBasicParsing
+    } catch {
+        return $null
+    }
+
+    # The zDev zip is the developer build
+    $Asset = $Release.assets |
+        Where-Object { $_.name -like "*ue4ss*.zip" -and $_.name -notmatch "zdev" } |
+        Sort-Object -Property size |
+        Select-Object -First 1
+    if (-not $Asset) { return $null }
+
+    return @{
+        Tag     = $Release.tag_name
+        Date    = ([string]([datetime]$Release.published_at).ToString("yyyy-MM-dd"))
+        Url     = $Asset.browser_download_url
+        Size    = $Asset.size
+        Sha256  = ([string]$Asset.digest) -replace "^sha256:", ""
+        ZipPath = Join-Path $env:TEMP "DynamicPals_UE4SS_$($Asset.id).zip"
+    }
+}
+
+# Downloads the release zip once and reuses it, so checking the version and installing share one download
+function Get-UE4SSZip($Latest) {
+    function Test-Zip {
+        if (-not (Test-Path $Latest.ZipPath)) { return $false }
+        if ($Latest.Sha256) { return (Get-FileHash -Path $Latest.ZipPath -Algorithm SHA256).Hash -eq $Latest.Sha256 }
+        return (Get-Item $Latest.ZipPath).Length -eq $Latest.Size
+    }
+
+    if (-not (Test-Zip)) {
+        Invoke-WebRequest -Uri $Latest.Url -OutFile $Latest.ZipPath -UseBasicParsing
+        if (-not (Test-Zip)) {
+            Remove-Item $Latest.ZipPath -Force -ErrorAction SilentlyContinue
+            throw "The UE4SS download is incomplete or damaged. Please try again."
+        }
+    }
+    return $Latest.ZipPath
+}
+
+# SHA256 of the UE4SS.dll inside the latest release
+function Get-LatestUE4SSDllHash($Latest) {
+    if (-not $Latest.DllHash) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $Zip = [IO.Compression.ZipFile]::OpenRead((Get-UE4SSZip $Latest))
+        try {
+            $Entry = $Zip.Entries | Where-Object { $_.Name -eq "UE4SS.dll" } | Select-Object -First 1
+            if (-not $Entry) { throw "The latest release has no UE4SS.dll." }
+            $Stream = $Entry.Open()
+            try {
+                $Sha = [Security.Cryptography.SHA256]::Create()
+                $Latest.DllHash = [BitConverter]::ToString($Sha.ComputeHash($Stream)) -replace "-", ""
+            } finally { $Stream.Dispose() }
+        } finally { $Zip.Dispose() }
+    }
+    return $Latest.DllHash
+}
+
+function Get-UE4SSStatus($DllPath, $Latest, $IsWorkshopLocation) {
+    if (-not (Test-Path $DllPath)) {
+        $Text = "Not Installed"
+        if ($Latest) { $Text += " (latest: $($Latest.Tag))" }
+        return @{ Text = $Text; Color = "Red" }
+    }
+
+    $Hash = (Get-FileHash -Path $DllPath -Algorithm SHA256).Hash
+    $Known = $UE4SS_Releases[$Hash]
+
+    if (-not $Latest) {
+        $Name = if ($Known) { $Known } else { "unknown build" }
+        return @{ Text = "Installed ($Name) - could not check GitHub for updates"; Color = "Yellow" }
+    }
+
+    $LatestText = "$($Latest.Tag), released $($Latest.Date)"
+    if ($Known -eq $Latest.Tag) { return @{ Text = "Up to Date ($LatestText)"; Color = "Green" } }
+    if ($Known) { return @{ Text = "OUTDATED (installed: $Known, latest: $LatestText)"; Color = "Red" } }
+
+    try {
+        if ($Hash -eq (Get-LatestUE4SSDllHash $Latest)) { return @{ Text = "Up to Date ($LatestText)"; Color = "Green" } }
+    } catch {
+        return @{ Text = "Installed (unknown build) - could not compare with $($Latest.Tag)"; Color = "Yellow" }
+    }
+    if ($IsWorkshopLocation) {
+        return @{ Text = "Workshop build, differs from the GitHub release ($LatestText)"; Color = "Yellow" }
+    }
+    return @{ Text = "OUTDATED or custom build (latest: $LatestText)"; Color = "Red" }
 }
 
 function Find-Palworld {
@@ -28,6 +128,8 @@ function Find-Palworld {
             $Matches = [regex]::Matches($VdfContent, '"path"\s+"([^"]+)"')
             foreach ($Match in $Matches) {
                 $LibPath = $Match.Groups[1].Value.Replace("\\", "\")
+                # Steam still lists libraries on drives that are no longer connected
+                if (-not (Test-Path $LibPath)) { continue }
                 $TestPath = Join-Path $LibPath "steamapps\common\Palworld"
                 if (Test-Path $TestPath) {
                     return $TestPath
@@ -250,7 +352,51 @@ function Install-DynamicPals($PalworldPath, $Ue4ssRoot, $ModDir, $RemoteVersion)
     }
 }
 
-function Install-UE4SS($Win64Dir, $Ue4ssRoot, $IsWorkshopLocation) {
+# Copies a release over an existing install file by file. "Copy-Item -Recurse" would put the bundled Mods
+# folder inside the existing one (Mods\Mods) and leave the old files in place.
+# Every file that gets replaced is kept in $BackupDir.
+function Copy-UE4SSFiles($SourceDir, $Ue4ssRoot, $BackupDir) {
+    # The user's own configuration
+    $KeepExisting = @("ue4ss-settings.ini", "mods\mods.txt", "mods\mods.json", "mods\bpmodloadermod\load_order.txt")
+    $SourceRoot = (Get-Item $SourceDir).FullName.TrimEnd("\")
+
+    foreach ($File in Get-ChildItem $SourceRoot -Recurse -File) {
+        $Relative = $File.FullName.Substring($SourceRoot.Length + 1)
+        if ($Relative -eq "dwmapi.dll") { continue }
+
+        $DestPath = Join-Path $Ue4ssRoot $Relative
+        if (Test-Path $DestPath) {
+            if ($KeepExisting -contains $Relative) {
+                Write-Host "Keeping existing $Relative..." -ForegroundColor Yellow
+                continue
+            }
+            Copy-WithBackup $File.FullName $DestPath (Join-Path $BackupDir $Relative)
+        } else {
+            New-Item -ItemType Directory -Force -Path (Split-Path $DestPath) | Out-Null
+            Copy-Item $File.FullName -Destination $DestPath -Force -ErrorAction Stop
+        }
+    }
+}
+
+function Copy-WithBackup($Source, $DestPath, $BackupPath) {
+    if (Test-Path $DestPath) {
+        if ((Get-FileHash $Source).Hash -eq (Get-FileHash $DestPath).Hash) { return }
+        New-Item -ItemType Directory -Force -Path (Split-Path $BackupPath) | Out-Null
+        Copy-Item $DestPath -Destination $BackupPath -Force -ErrorAction Stop
+    }
+    Copy-Item $Source -Destination $DestPath -Force -ErrorAction Stop
+}
+
+function Install-UE4SS($Win64Dir, $Ue4ssRoot, $IsWorkshopLocation, $Latest) {
+    if (-not $Latest) {
+        Write-Host "`nCould not reach GitHub to find the latest UE4SS for Palworld. Check your internet connection and try again." -ForegroundColor Red
+        return
+    }
+    if (Get-Process -Name "Palworld-Win64-Shipping" -ErrorAction SilentlyContinue) {
+        Write-Host "`nPalworld is running. Close the game first, then try again." -ForegroundColor Red
+        return
+    }
+
     if ($IsWorkshopLocation) {
         Write-Host "`n[NOTE] Steam Workshop UE4SS detected." -ForegroundColor Cyan
         Write-Host "This will overwrite/update UE4SS directly in the Steam Workshop folder:" -ForegroundColor Gray
@@ -259,71 +405,12 @@ function Install-UE4SS($Win64Dir, $Ue4ssRoot, $IsWorkshopLocation) {
         if ($Proceed -match '^(n|no)$') { return }
     }
 
-    Write-Host "`nSelect UE4SS Branch to Install:"
-    Write-Host "[1] " -NoNewline
-    Write-Host "Palworld-Experimental" -ForegroundColor Green -NoNewline
-    Write-Host " (Recommended, stable out-of-the-box)"
-
-    Write-Host "[2] " -NoNewline
-    Write-Host "Latest-Experimental" -ForegroundColor Red -NoNewline
-    Write-Host " (Upstream experimental release)"
-
-    $Choice = Read-Host "Enter choice (1 or 2, default is 1)"
-    if ([string]::IsNullOrWhiteSpace($Choice)) { $Choice = "1" }
-
-    $Headers = @{ "User-Agent" = "PowerShell-UE4SS-Installer" }
-    $Url = $null
-
-    if ($Choice -eq "2") {
-        Write-Host "Querying GitHub API for latest upstream release..." -ForegroundColor Cyan
-        $ApiUrl = "https://api.github.com/repos/UE4SS-RE/RE-UE4SS/releases/latest"
-        try {
-            $ReleaseData = Invoke-RestMethod -Uri $ApiUrl -Headers $Headers -UseBasicParsing
-            foreach ($asset in $ReleaseData.assets) {
-                if ($asset.name.EndsWith(".zip") -and $asset.name -notmatch "^zDEV" -and $asset.name -notmatch "^zCustom" -and $asset.name -notmatch "^zMap") {
-                    $Url = $asset.browser_download_url
-                    break
-                }
-            }
-        } catch {
-            Write-Host "Failed to query upstream release API: $_" -ForegroundColor Red
-            return
-        }
-    } else {
-        Write-Host "Querying GitHub API for latest Palworld release..." -ForegroundColor Cyan
-        $ApiUrl = "https://api.github.com/repos/Okaetsu/RE-UE4SS/releases/latest"
-        try {
-            $ReleaseData = Invoke-RestMethod -Uri $ApiUrl -Headers $Headers -UseBasicParsing
-
-            $TargetAsset = $ReleaseData.assets |
-                Where-Object { $_.name -like "*ue4ss*" -and $_.name.EndsWith(".zip") } |
-                Sort-Object -Property size |
-                Select-Object -First 1
-
-            if ($TargetAsset) {
-                Write-Host "Selected asset: $($TargetAsset.name) ($([math]::Round($TargetAsset.size / 1MB, 2)) MB)" -ForegroundColor Gray
-                $Url = $TargetAsset.browser_download_url
-            } else {
-                Write-Host "Could not find a valid UE4SS zip asset in the release." -ForegroundColor Red
-                return
-            }
-        } catch {
-            Write-Host "Failed to query Okaetsu release API: $_" -ForegroundColor Red
-            return
-        }
-    }
-
-    if (-not $Url) {
-        Write-Host "Error: No download URL could be resolved." -ForegroundColor Red
-        return
-    }
-
-    Write-Host "Downloading UE4SS..." -ForegroundColor Cyan
-    $ZipPath = Join-Path $env:TEMP "ue4ss.zip"
+    Write-Host "`nDownloading UE4SS for Palworld: $($Latest.Tag) ($([math]::Round($Latest.Size / 1MB, 2)) MB)..." -ForegroundColor Cyan
     $ExtPath = Join-Path $env:TEMP "ue4ss_ext"
+    $BackupDir = Join-Path $Ue4ssRoot "backup\$(Get-Date -Format 'yyyy-MM-dd_HH-mm-ss')"
 
     try {
-        Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
+        $ZipPath = Get-UE4SSZip $Latest
 
         if (Test-Path $ExtPath) { Remove-Item -Recurse -Force $ExtPath }
         Expand-Archive -Path $ZipPath -DestinationPath $ExtPath -Force
@@ -351,31 +438,17 @@ function Install-UE4SS($Win64Dir, $Ue4ssRoot, $IsWorkshopLocation) {
             }
         } else {
             if (Test-Path $ProxyDll) {
-                Copy-Item $ProxyDll -Destination (Join-Path $Win64Dir "dwmapi.dll") -Force
+                Copy-WithBackup $ProxyDll (Join-Path $Win64Dir "dwmapi.dll") (Join-Path $BackupDir "dwmapi.dll")
             }
         }
 
         # Deploy UE4SS files directly into $Ue4ssRoot
-        foreach ($item in Get-ChildItem $SourceDir) {
-            if ($item.Name.ToLower() -eq "dwmapi.dll") {
-                if (-not $IsWorkshopLocation) {
-                    Copy-Item $item.FullName -Destination (Join-Path $Win64Dir "dwmapi.dll") -Force
-                }
-                continue
-            }
-
-            $DestPath = Join-Path $Ue4ssRoot $item.Name
-            if ($item.Name.ToLower() -eq "ue4ss-settings.ini" -and (Test-Path $DestPath)) {
-                Write-Host "Keeping existing UE4SS-settings.ini..." -ForegroundColor Yellow
-                continue
-            }
-            Copy-Item $item.FullName -Destination $DestPath -Recurse -Force
-        }
+        Copy-UE4SSFiles $SourceDir $Ue4ssRoot $BackupDir
 
         # Configure mods.txt
         $ModsTxt = Join-Path $Ue4ssRoot "mods\mods.txt"
         if (Test-Path $ModsTxt) {
-            $Lines = Get-Content $ModsTxt
+            $Lines = [IO.File]::ReadAllLines($ModsTxt)
             $Mandatory = @{
                 "cheatmanagerenablermod" = "CheatManagerEnablerMod"; "consolecommandsmod" = "ConsoleCommandsMod"
                 "consoleenablermod" = "ConsoleEnablerMod"; "bpml_genericfunctions" = "BPML_GenericFunctions"
@@ -401,12 +474,14 @@ function Install-UE4SS($Win64Dir, $Ue4ssRoot, $IsWorkshopLocation) {
                     $ModifiedLines = ,"$($Mandatory[$key]) : 1" + $ModifiedLines
                 }
             }
-            Set-Content -Path $ModsTxt -Value $ModifiedLines -Encoding UTF8
+            # WriteAllLines writes no BOM; a BOM would become part of the first mod name
+            [IO.File]::WriteAllLines($ModsTxt, [string[]]$ModifiedLines)
         }
 
-        Remove-Item $ZipPath -Force
         Remove-Item $ExtPath -Recurse -Force
-        Write-Host "UE4SS installed successfully!" -ForegroundColor Green
+        Write-Host "UE4SS $($Latest.Tag) installed successfully!" -ForegroundColor Green
+        if (Test-Path $BackupDir) { Write-Host "The replaced files were saved to: $BackupDir" -ForegroundColor Gray }
+        Write-Host "Note: after a new UE4SS version, other DLL mods may crash the game until their authors update them." -ForegroundColor Yellow
     } catch {
         Write-Host "Failed to install UE4SS. Ensure the game is closed! Error: $_" -ForegroundColor Red
     }
@@ -441,6 +516,9 @@ $RemoteVersionStr = ([string]$RemoteResponse).Trim()
 $RemoteVersion = 0
 if ($RemoteVersionStr -match '^\d+$') { $RemoteVersion = [int]$RemoteVersionStr }
 
+Write-Host "`nChecking for the latest UE4SS for Palworld..." -ForegroundColor Cyan
+$LatestUE4SS = Get-LatestUE4SS
+
 while ($true) {
     # Dynamically resolve active root & mode
     $Config = Resolve-UE4SSRoot $PalworldPath $Win64Dir
@@ -469,18 +547,8 @@ while ($true) {
     }
     
     # Check UE4SS Status
-    $Ue4ssDll = Join-Path $Ue4ssRoot "UE4SS.dll"
-    if (Test-Path $Ue4ssDll) {
-        $Hash = (Get-FileHash -Path $Ue4ssDll -Algorithm SHA256).Hash
-        if ($UE4SS_Hashes.ContainsKey($Hash)) {
-            $HashInfo = $UE4SS_Hashes[$Hash]
-            Write-Host "UE4SS      : Installed ($($HashInfo.Text))" -ForegroundColor $HashInfo.Color
-        } else {
-            Write-Host "UE4SS      : Installed (Custom Build)" -ForegroundColor Yellow
-        }
-    } else {
-        Write-Host "UE4SS      : Not Installed" -ForegroundColor Red
-    }
+    $Ue4ssStatus = Get-UE4SSStatus (Join-Path $Ue4ssRoot "UE4SS.dll") $LatestUE4SS $IsWorkshopLocation
+    Write-Host "UE4SS      : $($Ue4ssStatus.Text)" -ForegroundColor $Ue4ssStatus.Color
 
     # Check Mod Status
     $StatusInfo = Get-ModStatus $ModDir $RemoteVersion
@@ -496,7 +564,7 @@ while ($true) {
     }
 
     Write-Host "`nSelect an option:"
-    Write-Host "[1] Install / Update UE4SS"
+    Write-Host "[1] Install / Update UE4SS (latest Palworld release)"
     Write-Host "[2] Install / Update Dynamic Pals"
     if ($IsDuplicate) {
         Write-Host "[D] " -NoNewline
@@ -508,7 +576,8 @@ while ($true) {
     $Choice = Read-Host "`nEnter option"
 
     if ($Choice -eq "1") {
-        Install-UE4SS $Win64Dir $Ue4ssRoot $IsWorkshopLocation
+        if (-not $LatestUE4SS) { $LatestUE4SS = Get-LatestUE4SS }
+        Install-UE4SS $Win64Dir $Ue4ssRoot $IsWorkshopLocation $LatestUE4SS
         Read-Host "`nPress Enter to return to menu..."
         Clear-Host
     } elseif ($Choice -eq "2") {

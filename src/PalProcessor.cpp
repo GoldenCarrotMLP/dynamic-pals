@@ -414,7 +414,134 @@ static void HotSwapWazaActionClasses(UObject* DestStaticParam, const std::wstrin
     }
 }
 
+// =========================================================================
+// SKIN MONTAGES IN ORIGINAL ACTIONS
+// =========================================================================
+// The game starts some actions by their original class, whatever WazaActionInstancedMap says: the phases and the death of
+// the Hartalis raid boss. Their montages belong to the original skeleton. A skin with its own skeleton cannot play them,
+// and the raid waits forever for them to end. The AI casts to these classes, so the action has to stay. Only the montages
+// it holds are replaced, right before it begins.
+struct FSkinMontages {
+    std::wstring OriginalPrefix; // "AM_LegendDeer_"
+    std::wstring SkinPrefix;     // "/Game/Pal/Animation/Character/Monster/LegendDeer/SexyHartalis/AM_SexyHartalis_"
+};
+static std::map<UObject*, FSkinMontages> GSkinMontages; // by Pal, only while its skin has animations of its own
+static std::mutex GSkinMontagesMutex;
+
+static bool StartsWithIgnoreCase(std::wstring_view str, std::wstring_view prefix);
+
+// SkinClassPath: ".../PalActorBP/LegendDeer/SexyHartalis/BP_SexyHartalis.BP_SexyHartalis_C". The montages lie in a folder
+// of the same name below Animation/Character/Monster, for the game's own Pals and for skins made with PalBaker.
+static bool MakeSkinMontages(const std::wstring& SkinClassPath, const std::wstring& OldCharID, FSkinMontages& Out) {
+    const std::wstring Marker = L"/PalActorBP/";
+    size_t Folder = SkinClassPath.find(Marker);
+    size_t Name = SkinClassPath.find_last_of(L'/');
+    size_t Dot = SkinClassPath.find(L'.');
+    if (Folder == std::wstring::npos || Dot == std::wstring::npos || Dot < Name) return false;
+    Folder += Marker.size();
+    if (Name < Folder || SkinClassPath.compare(Name, 4, L"/BP_") != 0) return false;
+
+    Out.OriginalPrefix = L"AM_" + OldCharID + L"_";
+    Out.SkinPrefix = L"/Game/Pal/Animation/Character/Monster/" + SkinClassPath.substr(Folder, Name + 1 - Folder)
+                   + L"AM_" + SkinClassPath.substr(Name + 4, Dot - Name - 4) + L"_";
+    return true;
+}
+
+// Owned: an action or component of the Pal
+static bool GetSkinMontages(UObject* Owned, FSkinMontages& Out) {
+    std::lock_guard<std::mutex> lock(GSkinMontagesMutex);
+    if (GSkinMontages.empty()) return false;
+    for (UObject* Obj = Owned; Obj; Obj = Obj->GetOuterPrivate()) {
+        auto it = GSkinMontages.find(Obj);
+        if (it != GSkinMontages.end()) {
+            Out = it->second;
+            return true;
+        }
+    }
+    return false;
+}
+
+// The skin's version of an original montage. Null for every other object, or if the skin has none.
+static UObject* FindSkinMontage(const FSkinMontages& Montages, UObject* Original) {
+    if (!Original || !Utils::IsObjectValid(Original)) return nullptr;
+    std::wstring Name = Original->GetName();
+    if (!StartsWithIgnoreCase(Name, Montages.OriginalPrefix)) return nullptr;
+
+    UObject* Own = Utils::LoadAssetSafely(Montages.SkinPrefix + Name.substr(Montages.OriginalPrefix.size()));
+    if (!Own || !Utils::IsObjectValid(Own) || Own->GetClassPrivate() != Original->GetClassPrivate()) return nullptr;
+    return Own;
+}
+
+// Replaces the montages in a property, also inside of structs and arrays (the actions keep them in an array of structs)
+static int ReplaceMontages(FProperty* Prop, void* Value, const FSkinMontages& Montages) {
+    int Count = 0;
+    if (FObjectProperty* ObjectProp = CastField<FObjectProperty>(Prop)) {
+        UObject*& Montage = *static_cast<UObject**>(Value);
+        if (UObject* Own = FindSkinMontage(Montages, Montage)) {
+            Montage = Own;
+            ++Count;
+        }
+    } else if (FStructProperty* StructProp = CastField<FStructProperty>(Prop)) {
+        for (FProperty* Member : TFieldRange<FProperty>(StructProp->GetStruct(), EFieldIterationFlags::IncludeSuper)) {
+            Count += ReplaceMontages(Member, Member->ContainerPtrToValuePtr<void>(Value), Montages);
+        }
+    } else if (FArrayProperty* ArrayProp = CastField<FArrayProperty>(Prop)) {
+        FScriptArray* Items = static_cast<FScriptArray*>(Value);
+        FProperty* Inner = ArrayProp->GetInner();
+        for (int32_t i = 0; i < Items->Num(); ++i) {
+            Count += ReplaceMontages(Inner, static_cast<uint8_t*>(Items->GetData()) + i * Inner->GetSize(), Montages);
+        }
+    }
+    return Count;
+}
+
+void PalProcessor::UseSkinMontages(UObject* Action) {
+    FSkinMontages Montages;
+    if (!Action || !GetSkinMontages(Action, Montages)) return;
+
+    int Count = 0;
+    for (FProperty* Prop : TFieldRange<FProperty>(Action->GetClassPrivate(), EFieldIterationFlags::IncludeSuper)) {
+        Count += ReplaceMontages(Prop, Prop->ContainerPtrToValuePtr<void>(Action), Montages);
+    }
+    if (Count > 0) DP_LOG(Default, "[SkinMontages] '{}' plays {} montages of the skin.", Action->GetClassPrivate()->GetName(), Count);
+}
+
+void PalProcessor::UseSkinMontage(UObject* MeshComp, UObject*& Montage) {
+    FSkinMontages Montages;
+    if (!MeshComp || !GetSkinMontages(MeshComp, Montages)) return;
+    if (UObject* Own = FindSkinMontage(Montages, Montage)) {
+        Montage = Own;
+        DP_LOG(Default, "[SkinMontages] Playing '{}'.", Own->GetName());
+    }
+}
+
+// The Hartalis raid only goes on when these montages end or send their event ("Cast", "Land", "WearyEnd"). Without them
+// the boss can never be beaten. Returns the first one the skin lacks, or has without its events (PalBaker dropped them
+// until 2026-12-19).
+static std::wstring FindMissingRaidMontage(const std::wstring& CharID, const std::wstring& SkinClassPath) {
+    if (CharID != L"LegendDeer") return L"";
+
+    auto CountEvents = [](UObject* Montage) {
+        FProperty* Prop = Utils::GetProperty(Montage, STR("BranchingPointMarkers"), true);
+        return Prop ? Prop->ContainerPtrToValuePtr<FScriptArray>(Montage)->Num() : 0;
+    };
+    FSkinMontages Montages;
+    bool bKnown = MakeSkinMontages(SkinClassPath, CharID, Montages);
+    for (const std::wstring Track : { L"BarrierRelease_Start", L"BarrierRelease_End", L"ModeChange_Start", L"ModeChange_End",
+                                      L"RadiantPurge_01", L"RadiantPurge_02", L"RadiantPurge_03", L"RadiantPurge_End" }) {
+        UObject* Original = Utils::LoadAssetSafely(L"/Game/Pal/Animation/Character/Monster/LegendDeer/AM_LegendDeer_" + Track);
+        if (!Original) continue;
+        UObject* Own = bKnown ? FindSkinMontage(Montages, Original) : nullptr;
+        if (!Own || CountEvents(Own) < CountEvents(Original)) return Track;
+    }
+    return L"";
+}
+
 static void SyncStaticCharacterParams(UObject* SrcStaticParam, UObject* DestCharacter) {
+    {
+        std::lock_guard<std::mutex> lock(GSkinMontagesMutex);
+        GSkinMontages.erase(DestCharacter);
+    }
     if (!SrcStaticParam || !DestCharacter || !Utils::IsObjectValid(SrcStaticParam) || !IsValidPalActor(DestCharacter)) return;
 
     UObject* DestStaticParam = nullptr;
@@ -467,6 +594,14 @@ static void SyncStaticCharacterParams(UObject* SrcStaticParam, UObject* DestChar
 
     if (!OldCharID.empty() && !NewTargetID.empty() && OldCharID != NewTargetID) {
         HotSwapWazaActionClasses(DestStaticParam, OldCharID, NewTargetID);
+    }
+
+    // Remember where the skin keeps its montages, for actions that keep their original class
+    FSkinMontages Montages;
+    if (SrcClass && SrcClass != DestCharacter->GetClassPrivate() && !OldCharID.empty() &&
+        MakeSkinMontages(SrcClass->GetPathName(), OldCharID, Montages)) {
+        std::lock_guard<std::mutex> lock(GSkinMontagesMutex);
+        GSkinMontages[DestCharacter] = Montages;
     }
 
     // 3. Re-initialize ActionComponent common actions
@@ -750,6 +885,47 @@ static void ReLinkAnimLayers(UObject* MeshComp, UObject* TargetCDO, UObject* Cha
         Utils::SafeProcessEvent(AnimInst, SetAdditiveFunc, &AdditiveParams);
     }
 }
+
+// Each PalFacialComponent's own bIsEnableEyeBlink, recorded before we first change it.
+// Entries are dropped only when the component is deleted (OnUObjectDeleted). Clearing this on a
+// session reset could re-record a value we had already overwritten.
+static std::map<UObject*, bool> GOriginalBlinkEnabled;
+static std::mutex GOriginalBlinkMutex;
+
+static bool GetOriginalBlinkEnabled(UObject* FacialComp) {
+	std::lock_guard<std::mutex> lock(GOriginalBlinkMutex);
+	auto it = GOriginalBlinkEnabled.find(FacialComp);
+	if (it != GOriginalBlinkEnabled.end()) return it->second;
+
+	bool bEnabled = true;
+	Utils::GetPropertyValue<bool>(FacialComp, STR("bIsEnableEyeBlink"), bEnabled, true);
+	GOriginalBlinkEnabled[FacialComp] = bEnabled;
+	return bEnabled;
+}
+
+// Most humans blink with the "eye_close" morph target and have no eye material slot.
+static bool HasBlinkMorph(UObject* FaceMeshComp) {
+	UObject* Mesh = nullptr;
+	if (!Utils::GetPropertyValue<UObject*>(FaceMeshComp, STR("SkeletalMesh"), Mesh, true) || !Mesh) {
+		Utils::GetPropertyValue<UObject*>(FaceMeshComp, STR("SkinnedAsset"), Mesh, true);
+	}
+	if (!Mesh || !Utils::IsObjectValid(Mesh)) return false;
+
+	FProperty* MorphsProp = Utils::GetProperty(Mesh, STR("MorphTargets"), true);
+	if (!MorphsProp) return false;
+	TArray<UObject*>* Morphs = MorphsProp->ContainerPtrToValuePtr<TArray<UObject*>>(Mesh);
+	if (!Morphs) return false;
+
+	for (int32 i = 0; i < Morphs->Num(); ++i) {
+		UObject* Morph = (*Morphs)[i];
+		if (!Morph || !Utils::IsObjectValid(Morph)) continue;
+		std::wstring name = Morph->GetName();
+		std::transform(name.begin(), name.end(), name.begin(), ::towlower);
+		if (name == L"eye_close") return true;
+	}
+	return false;
+}
+
 static void RefreshFacialModule(UObject* Character, UObject* MeshComp, UObject* TargetCDO = nullptr, const SwapConfig* CurrentSwap = nullptr) {
 	if (!IsValidPalActor(Character) || !MeshComp || !Utils::IsObjectValid(MeshComp)) return;
 
@@ -848,7 +1024,8 @@ static void RefreshFacialModule(UObject* Character, UObject* MeshComp, UObject* 
 	int32 BaseEyeIndex = -1;
 	int32 BaseMouthIndex = -1;
 	int32 BaseBrowIndex = -1;
-	bool bTargetEnableBlink = true;
+	// Never read the live flag here: it may hold the value a previous swap left behind.
+	bool bTargetEnableBlink = GetOriginalBlinkEnabled(FacialComp);
 
 	UObject* IndexSourceModule = (TargetMainModule && Utils::IsObjectValid(TargetMainModule)) ? TargetMainModule : MainModule;
 	Utils::GetPropertyValue<int32>(IndexSourceModule, STR("EyeMaterialIndex"), BaseEyeIndex, true);
@@ -857,8 +1034,6 @@ static void RefreshFacialModule(UObject* Character, UObject* MeshComp, UObject* 
 
 	if (TargetFacialComp && Utils::IsObjectValid(TargetFacialComp)) {
 		Utils::GetPropertyValue<bool>(TargetFacialComp, STR("bIsEnableEyeBlink"), bTargetEnableBlink, true);
-	} else {
-		Utils::GetPropertyValue<bool>(FacialComp, STR("bIsEnableEyeBlink"), bTargetEnableBlink, true);
 	}
 
 	// 7. Query material slots on FaceMeshComp
@@ -1056,7 +1231,10 @@ static void RefreshFacialModule(UObject* Character, UObject* MeshComp, UObject* 
 		ResolvedBrowIndex = -1;
 	}
 
-	bool bShouldEnableBlink = (ResolvedEyeIndex >= 0) && bTargetEnableBlink && !bEyeReplacedWithNonBlink && !bDisableBlinkConfig;
+	// ResolvedEyeIndex is already -1 here if the eye material was replaced by a non-eye one.
+	// Morph blinking does not touch materials, so it works without an eye slot.
+	const bool bHasBlinkMorph = HasBlinkMorph(FaceMeshComp);
+	bool bShouldEnableBlink = (ResolvedEyeIndex >= 0 || bHasBlinkMorph) && bTargetEnableBlink && !bDisableBlinkConfig;
 
 	// 12. CLEANUP / DE-SETUP OF DYNAMIC MATERIALS ON NON-FACIAL SLOTS
 	for (int32 i = 0; i < NumMaterials; ++i) {
@@ -1160,8 +1338,8 @@ static void RefreshFacialModule(UObject* Character, UObject* MeshComp, UObject* 
 				UObject* SkeletalMeshComponent;
 			} SetupParams{ FaceMeshComp };
 			Utils::SafeProcessEvent(MainModule, SetupFunc, &SetupParams);
-			DP_LOG(Default, "[Facial] Executed Setup_FacialModule for Pal '{}' on slot {} (FaceMesh: '{}').",
-			       Character->GetName(), ResolvedEyeIndex, FaceMeshComp->GetName());
+			DP_LOG(Default, "[Facial] Executed Setup_FacialModule for Pal '{}' on slot {} (FaceMesh: '{}', blink morph: {}).",
+			       Character->GetName(), ResolvedEyeIndex, FaceMeshComp->GetName(), bHasBlinkMorph);
 		}
 
 		UFunction* SetUpTestMeshFunc = FacialComp->GetFunctionByNameInChain(STR("SetUpTestMesh"));
@@ -1172,11 +1350,9 @@ static void RefreshFacialModule(UObject* Character, UObject* MeshComp, UObject* 
 			Utils::SafeProcessEvent(FacialComp, SetUpTestMeshFunc, &TestParams);
 		}
 
+		// Applies the default eyes and mouth. Do not call ChangeEyeAndMouthMesh after it: even with
+		// "Default" the game treats that as a forced expression and stops blinking.
 		Utils::CallFunction(FacialComp, STR("ChangeDefaultFacial"));
-		struct {
-			uint8_t Eye;
-		} EyeParam{ 1 }; // EPalFacialEyeType::Default
-		Utils::CallFunction(FacialComp, STR("ChangeEyeAndMouthMesh"), &EyeParam);
 	}
 }
 
@@ -1361,7 +1537,10 @@ std::wstring PalProcessor::StripCharacterPrefix(const std::wstring& InputID) {
 
 	if      (StartsWithIgnoreCase(result, L"MiddleBoss_")) result = result.substr(11);
 	else if (StartsWithIgnoreCase(result, L"BOSS_"))       result = result.substr(5);
-	else if (StartsWithIgnoreCase(result, L"RAID_"))       result = result.substr(5);
+	else if (StartsWithIgnoreCase(result, L"RAID_")) {
+		result = result.substr(5);
+		if (result.ends_with(L"_2")) result.resize(result.size() - 2); // ultra version: RAID_LegendDeer_2
+	}
 	else if (StartsWithIgnoreCase(result, L"GYM_"))        result = result.substr(4);
 	else if (StartsWithIgnoreCase(result, L"PREDATOR_"))   result = result.substr(9);
 
@@ -1645,6 +1824,9 @@ void PalProcessor::ClearAllSwappedStatus() {
 	RuntimeStatsCache.clear();
 	ProcessedPals.clear();
 	ProcessingQueue.clear();
+
+	std::lock_guard<std::mutex> montageLock(GSkinMontagesMutex);
+	GSkinMontages.clear();
 }
 
 void PalProcessor::ClearSwappedStatus(const std::wstring& InstanceID, RC::Unreal::UObject* Character) {
@@ -1655,6 +1837,15 @@ void PalProcessor::ClearSwappedStatus(const std::wstring& InstanceID, RC::Unreal
 }
 
 bool PalProcessor::OnUObjectDeleted(RC::Unreal::UObject* Obj) {
+	{
+		std::lock_guard<std::mutex> blinkLock(GOriginalBlinkMutex);
+		GOriginalBlinkEnabled.erase(Obj);
+	}
+	{
+		std::lock_guard<std::mutex> montageLock(GSkinMontagesMutex);
+		GSkinMontages.erase(Obj);
+	}
+
 	std::lock_guard<std::mutex> lock(QueueMutex);
 	bool bFound = false;
 
@@ -1954,6 +2145,98 @@ static void BindNativeMontageNotifies(UObject* AnimInst, const FAnimStateCache& 
         }
     }
 }
+
+// =========================================================================
+// COMPATIBLE-SKELETON SUPPORT
+// =========================================================================
+// USkeletalMeshComponent::InitAnim (UE 5.1) destroys and recreates the main AnimInstance
+// whenever AnimInstance->CurrentSkeleton != NewMesh->Skeleton. That is a pointer compare,
+// not USkeleton::IsCompatible, so a mesh built on a *compatible* skeleton always trips it.
+// A recreated instance never receives NativeBeginPlay / BlueprintBeginPlay (UE 5.1 only
+// calls those from USkeletalMeshComponent::BeginPlay), which leaves UPalAnimInstance's
+// Montage_PlayList / OnMontageNotifyBeginDelegate wiring and ABP_MonsterBase's TSCached_*
+// references unset. Skills that advance on those (Tackle module "Starttossin",
+// KingBahamut AirCrash "JumpUp"/"Burst", DarkMechaDragon SetFunnel/WarpComet, ...) stall.
+//
+// Instead of rewriting NewSkelMesh->Skeleton (which mutates the shared mesh asset and
+// throws away the compatible-skeleton setup), seed the live instance's CurrentSkeleton
+// with the incoming mesh's skeleton. InitAnim then sees no mismatch, keeps the instance
+// and only re-initialises it; InitializeAnimation assigns that same skeleton itself.
+// Vanilla montages keep playing because Montage_Play checks
+// CurrentSkeleton->IsCompatible(MontageSkeleton), which holds when the mesh's skeleton
+// lists the vanilla skeleton in CompatibleSkeletons.
+static bool IsPalAnimInstance(UObject* AnimInst) {
+    if (!AnimInst || !Utils::IsObjectValid(AnimInst)) return false;
+    UClass* PalAnimClass = Utils::GetClassCached(STR("/Script/Pal.PalAnimInstance"), true);
+    UClass* Cls = AnimInst->GetClassPrivate();
+    return PalAnimClass && Cls && Cls->IsChildOf(PalAnimClass);
+}
+
+// True if Skeleton lists VanillaSkeleton in CompatibleSkeletons, which is what Montage_Play needs.
+// The soft pointers are compared by path, so nothing has to be loaded or resolved.
+static_assert(sizeof(AltrSoftObjectPtr) == 0x30);
+static_assert(offsetof(AltrSoftObjectPtr, ObjectID) == 0x10);
+static_assert(offsetof(AltrSoftObjectPath, AssetName) == 0x8);
+
+static bool ListsCompatibleSkeleton(UObject* Skeleton, UObject* VanillaSkeleton) {
+    FProperty* Prop = Utils::GetProperty(Skeleton, STR("CompatibleSkeletons"), true);
+    auto* List = Prop ? Prop->ContainerPtrToValuePtr<TArray<AltrSoftObjectPtr>>(Skeleton) : nullptr;
+    if (!List) return false;
+    const FName PackageName = VanillaSkeleton->GetOutermost()->GetFName();
+    const FName AssetName = VanillaSkeleton->GetFName();
+    for (int32_t i = 0; i < List->Num(); ++i) {
+        const AltrSoftObjectPath& Path = (*List)[i].ObjectID;
+        if (Path.PackageName == PackageName && Path.AssetName == AssetName) return true;
+    }
+    return false;
+}
+
+// Returns true when the mesh can keep its own skeleton (same skeleton, or CurrentSkeleton was
+// seeded). Returns false when the caller should fall back to the legacy behaviour of
+// re-pointing the mesh at the vanilla skeleton: meshes whose skeleton does not list the vanilla
+// one in CompatibleSkeletons only work that way, and their montages would otherwise be rejected.
+static bool PreseedAnimInstanceSkeleton(UObject* AnimInst, UObject* NewSkelMesh, UObject* VanillaSkeleton) {
+    if (!AnimInst || !Utils::IsObjectValid(AnimInst)) return false;
+    if (!NewSkelMesh || !Utils::IsObjectValid(NewSkelMesh)) return false;
+
+    UObject* NewSkeleton = nullptr;
+    Utils::GetPropertyValue<UObject*>(NewSkelMesh, STR("Skeleton"), NewSkeleton, true);
+    if (!NewSkeleton || !Utils::IsObjectValid(NewSkeleton)) return false;
+
+    UObject* CurrentSkeleton = nullptr;
+    Utils::GetPropertyValue<UObject*>(AnimInst, STR("CurrentSkeleton"), CurrentSkeleton, true);
+    if (CurrentSkeleton == NewSkeleton) return true; // Same-skeleton replacer: nothing to do.
+
+    if (!VanillaSkeleton || !Utils::IsObjectValid(VanillaSkeleton)) return false;
+    if (NewSkeleton != VanillaSkeleton && !ListsCompatibleSkeleton(NewSkeleton, VanillaSkeleton)) {
+        DP_LOG(Default, "[CompatSkeleton] Skeleton '{}' does not list '{}' as compatible; falling back to the vanilla skeleton for this mesh.",
+            NewSkeleton->GetName(), VanillaSkeleton->GetName());
+        return false;
+    }
+
+    if (!Utils::SetPropertyValue<UObject*>(AnimInst, STR("CurrentSkeleton"), NewSkeleton, true)) {
+        DP_LOG(Default, "[CompatSkeleton] Could not write CurrentSkeleton on '{}'; falling back to the vanilla skeleton.",
+            AnimInst->GetName());
+        return false;
+    }
+
+    DP_LOG(Default, "[CompatSkeleton] Seeded CurrentSkeleton '{}' -> '{}' on '{}' so InitAnim keeps the existing instance.",
+        CurrentSkeleton ? CurrentSkeleton->GetName() : std::wstring(L"None"), NewSkeleton->GetName(), AnimInst->GetName());
+    return true;
+}
+
+// Fallback for instances that were recreated anyway (AnimTarget swaps, or the seed failed):
+// replay the Blueprint half of BeginPlay so ABP_MonsterBase re-caches its owner/components.
+// The native half (UPalAnimInstance::NativeBeginPlay) is not a UFUNCTION; its delegate wiring
+// is covered by BindNativeMontageNotifies below.
+static void InvokeBlueprintBeginPlay(UObject* AnimInst) {
+    if (!AnimInst || !Utils::IsObjectValid(AnimInst)) return;
+    UFunction* BeginPlayFunc = AnimInst->GetFunctionByNameInChain(STR("BlueprintBeginPlay"));
+    if (BeginPlayFunc) {
+        Utils::SafeProcessEvent(AnimInst, BeginPlayFunc, nullptr);
+    }
+}
+
 // =========================================================================
 // APPLY MESH & ANIM
 // =========================================================================
@@ -2037,8 +2320,24 @@ static void ApplyMeshAndAnim(const FMeshApplyParams& Params, bool bNeedsAnimRebu
 
     // 4. Rebuild Assets
     if (Params.NewSkelMesh && Utils::IsObjectValid(Params.NewSkelMesh)) {
-        if (Params.TargetSkeleton && Utils::IsObjectValid(Params.TargetSkeleton)) {
-            Utils::SetPropertyValue<UObject*>(Params.NewSkelMesh, STR("Skeleton"), Params.TargetSkeleton, false);
+        // Keep the mesh's own (possibly compatible) skeleton. Rather than rewriting the shared
+        // asset, stop InitAnim from tearing down the live AnimInstance (see
+        // PreseedAnimInstanceSkeleton). When bNeedsAnimRebuild is set the instance was already
+        // cleared above, so there is nothing to keep.
+        bool bKeepMeshSkeleton = !bNeedsAnimRebuild &&
+            PreseedAnimInstanceSkeleton(OldAnimInst, Params.NewSkelMesh, Params.TargetSkeleton);
+
+        // Legacy path: only for meshes whose skeleton cannot play the vanilla montages
+        // (or AnimTarget rebuilds), where re-pointing at the vanilla skeleton is still needed.
+        if (!bKeepMeshSkeleton && Params.TargetSkeleton && Utils::IsObjectValid(Params.TargetSkeleton)) {
+            UObject* MeshSkeleton = nullptr;
+            Utils::GetPropertyValue<UObject*>(Params.NewSkelMesh, STR("Skeleton"), MeshSkeleton, true);
+            if (MeshSkeleton != Params.TargetSkeleton) {
+                Utils::SetPropertyValue<UObject*>(Params.NewSkelMesh, STR("Skeleton"), Params.TargetSkeleton, false);
+            }
+            if (!bNeedsAnimRebuild && OldAnimInst && Utils::IsObjectValid(OldAnimInst)) {
+                Utils::SetPropertyValue<UObject*>(OldAnimInst, STR("CurrentSkeleton"), Params.TargetSkeleton, true);
+            }
         }
         struct { UObject* InMesh; bool bReinitPose; } MeshParams{ Params.NewSkelMesh, true };
         Utils::CallFunction(Params.MeshComp, STR("SetSkinnedAssetAndUpdate"), &MeshParams);
@@ -2086,6 +2385,16 @@ static void ApplyMeshAndAnim(const FMeshApplyParams& Params, bool bNeedsAnimRebu
     UObject* NewAnimInst = nullptr;
     Utils::CallFunction(Params.MeshComp, STR("GetAnimInstance"), &NewAnimInst);
     if (NewAnimInst && Utils::IsObjectValid(NewAnimInst) && IsValidPalActor(Params.Character)) {
+        // Pointer compare only: OldAnimInst may already be torn down, so never dereference it here.
+        // (It cannot have been reused for NewAnimInst: an unreachable object keeps its memory until GC.)
+        if (NewAnimInst != OldAnimInst) {
+            if (!bNeedsAnimRebuild) {
+                DP_LOG(Default, "[CompatSkeleton] AnimInstance was recreated during the swap (now '{}'); replaying BlueprintBeginPlay.",
+                    NewAnimInst->GetName());
+            }
+            InvokeBlueprintBeginPlay(NewAnimInst);
+        }
+
         RestoreAnimInstanceCaches(Params.Character, NewAnimInst, StateCache);
         BindNativeMontageNotifies(NewAnimInst, StateCache, Params.Character);
 
@@ -2093,7 +2402,12 @@ static void ApplyMeshAndAnim(const FMeshApplyParams& Params, bool bNeedsAnimRebu
         Utils::CallFunction(Params.MeshComp, STR("GetPostProcessInstance"), &PostProcessInst);
         if (PostProcessInst && Utils::IsObjectValid(PostProcessInst)) {
             RestoreAnimInstanceCaches(Params.Character, PostProcessInst, StateCache);
-            BindNativeMontageNotifies(PostProcessInst, StateCache, Params.Character);
+            // BindNativeMontageNotifies writes at UPalAnimInstance-only offsets (0x348/0x358 lie past
+            // UAnimInstance). Mesh post-process ABPs (spring bone / KawaiiPhysics) derive from plain
+            // UAnimInstance, where those offsets are the Blueprint's own members.
+            if (IsPalAnimInstance(PostProcessInst)) {
+                BindNativeMontageNotifies(PostProcessInst, StateCache, Params.Character);
+            }
         }
     }
 
@@ -2775,6 +3089,20 @@ if (SwapIdentity::IsDynamicSkin(CurrentSkinName)) {
 				}
 			} else if (NativeAsyncLoader::GetPendingCount(Character) > 0) {
 				return true;
+			}
+
+			if (!ResolvedAnimPath.empty() && StartsWithIgnoreCase(RawCharID, L"RAID_")) {
+				std::wstring MissingMontage = FindMissingRaidMontage(CharID, ResolvedAnimPath);
+				if (!MissingMontage.empty()) {
+					DP_LOG(Warning, "Raid boss keeps its normal look: skin '{}' has no working '{}' animation and would block the raid. It needs a new bake with the current PalBaker.",
+					       finalConfig.SwapLabel, MissingMontage);
+
+					PalPersistData vanillaData;
+					vanillaData.InstanceID = id.InstanceID;
+					vanillaData.SizeMultiplier = 1.0;
+					SaveManager::Get().SetPersistData(id.InstanceID, vanillaData, false);
+					return false;
+				}
 			}
 
 			if (bIsLiveEvolution) {

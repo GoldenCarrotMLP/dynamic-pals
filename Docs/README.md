@@ -54,7 +54,7 @@ When a Pal spawns, DynamicPals evaluates every loaded config entry targeting tha
 
 If two or more configurations tie for the lowest score, the engine resolves the tie using a weighted random distribution based on each config's `SpawnWeight`. Configs with `SpawnWeight: 0` never win automatically, but can still be picked from the in-game menu.
 
-Boss/alpha prefixes (`BOSS_`, `MiddleBoss_`, `RAID_`, `GYM_`, `PREDATOR_`) and the `_Otomo` suffix are stripped from a Pal's ID before matching, so a config for `"PinkCat"` also applies to alpha PinkCats.
+Boss/alpha prefixes (`BOSS_`, `MiddleBoss_`, `RAID_`, `GYM_`, `PREDATOR_`) and the `_Otomo` suffix (for raid bosses also the `_2` of the ultra version) are stripped from a Pal's ID before matching, so a config for `"PinkCat"` also applies to alpha PinkCats.
 
 ### Scoring Rules:
 | Condition | Match Outcome | Score Adjustment / Action |
